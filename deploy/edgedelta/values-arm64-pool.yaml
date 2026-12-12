@@ -2,8 +2,6 @@
 default:
   # The ai-demo node group is tainted so only the demo runs there.
   schedulingRules:
-    nodeSelector:
-      eks.amazonaws.com/nodegroup: ai-demo
     tolerations:
       - key: ai-demo
         operator: Equal
@@ -11,8 +9,6 @@ default:
         effect: NoSchedule
 
 opentelemetry-collector:
-  nodeSelector:
-    eks.amazonaws.com/nodegroup: ai-demo
   tolerations:
     - key: ai-demo
       operator: Equal
