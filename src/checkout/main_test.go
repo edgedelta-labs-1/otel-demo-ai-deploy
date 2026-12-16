@@ -187,3 +187,81 @@ func TestSendToPostProcessorWithNilProducerDoesNotPanic(t *testing.T) {
 		t.Errorf("expected diagnostic log for nil producer, got: %q", logs.String())
 	}
 }
+
+func newShippingQuoteTestCheckout(t *testing.T, fail bool, calls *int) *checkout {
+	t.Helper()
+	prevLogger, prevTracer := logger, tracer
+	logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	tracer = noop.NewTracerProvider().Tracer("test")
+	t.Cleanup(func() { logger, tracer = prevLogger, prevTracer })
+
+	client := &http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			*calls++
+			if fail {
+				return &http.Response{StatusCode: http.StatusInternalServerError, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header), Request: req}, nil
+			}
+			body := `{"cost_usd":{"currency_code":"USD","units":42}}`
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: req}, nil
+		}),
+	}
+	return &checkout{shippingSvcAddr: "http://shipping.test", httpClient: client}
+}
+
+func TestQuoteExpressShippingReturnsOnFirstSuccessWithoutBackoff(t *testing.T) {
+	calls := 0
+	cs := newShippingQuoteTestCheckout(t, false, &calls)
+	standard := &pb.Money{CurrencyCode: "USD", Units: 1}
+
+	start := time.Now()
+	got := cs.quoteExpressShipping(context.Background(), &pb.Address{}, nil, standard)
+	elapsed := time.Since(start)
+
+	if calls != 1 {
+		t.Errorf("shipping calls = %d, want 1", calls)
+	}
+	if got.GetUnits() != 42 {
+		t.Errorf("quote units = %d, want 42 (express quote)", got.GetUnits())
+	}
+	if elapsed >= expressQuoteBackoff/2 {
+		t.Errorf("elapsed = %v, want < %v (no backoff on success)", elapsed, expressQuoteBackoff/2)
+	}
+}
+
+func TestQuoteExpressShippingFailureFallsBackWithoutTrailingBackoff(t *testing.T) {
+	calls := 0
+	cs := newShippingQuoteTestCheckout(t, true, &calls)
+	standard := &pb.Money{CurrencyCode: "USD", Units: 1}
+
+	start := time.Now()
+	got := cs.quoteExpressShipping(context.Background(), &pb.Address{}, nil, standard)
+	elapsed := time.Since(start)
+
+	if calls != expressQuoteAttempts {
+		t.Errorf("shipping calls = %d, want %d", calls, expressQuoteAttempts)
+	}
+	if got != standard {
+		t.Errorf("quote = %v, want standard fallback", got)
+	}
+	maxElapsed := time.Duration(expressQuoteAttempts-1)*expressQuoteBackoff + expressQuoteBackoff/2
+	if elapsed >= maxElapsed {
+		t.Errorf("elapsed = %v, want < %v (no backoff after final attempt)", elapsed, maxElapsed)
+	}
+}
+
+func TestQuoteExpressShippingHonorsContextCancellation(t *testing.T) {
+	calls := 0
+	cs := newShippingQuoteTestCheckout(t, true, &calls)
+	standard := &pb.Money{CurrencyCode: "USD", Units: 1}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	got := cs.quoteExpressShipping(ctx, &pb.Address{}, nil, standard)
+	if elapsed := time.Since(start); elapsed >= expressQuoteBackoff/2 {
+		t.Errorf("elapsed = %v, want < %v (cancelled backoff)", elapsed, expressQuoteBackoff/2)
+	}
+	if got != standard {
+		t.Errorf("quote = %v, want standard fallback", got)
+	}
+}
