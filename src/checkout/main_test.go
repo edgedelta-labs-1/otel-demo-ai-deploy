@@ -187,3 +187,55 @@ func TestSendToPostProcessorWithNilProducerDoesNotPanic(t *testing.T) {
 		t.Errorf("expected diagnostic log for nil producer, got: %q", logs.String())
 	}
 }
+
+func TestQuoteExpressShippingReturnsFirstSuccessWithoutBackoff(t *testing.T) {
+	prevLogger, prevTracer := logger, tracer
+	logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	tracer = noop.NewTracerProvider().Tracer("test")
+	t.Cleanup(func() { logger, tracer = prevLogger, prevTracer })
+
+	newCheckout := func(failures int, calls *int) *checkout {
+		return &checkout{
+			shippingSvcAddr: "http://shipping.test",
+			httpClient: &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				*calls++
+				status, body := http.StatusOK, `{"cost_usd":{"currency_code":"USD","units":12}}`
+				if *calls <= failures {
+					status, body = http.StatusServiceUnavailable, ""
+				}
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: req}, nil
+			})},
+		}
+	}
+	standard := &pb.Money{CurrencyCode: "USD", Units: 5}
+
+	tests := []struct {
+		desc      string
+		failures  int
+		wantCalls int
+		wantUnits int64
+		minDur    time.Duration
+		maxDur    time.Duration
+	}{
+		{desc: "first attempt succeeds", failures: 0, wantCalls: 1, wantUnits: 12, maxDur: expressQuoteBackoff / 2},
+		{desc: "second attempt succeeds", failures: 1, wantCalls: 2, wantUnits: 12, minDur: expressQuoteBackoff, maxDur: 2 * expressQuoteBackoff},
+		{desc: "all attempts fail falls back", failures: expressQuoteAttempts, wantCalls: expressQuoteAttempts, wantUnits: 5,
+			minDur: time.Duration(expressQuoteAttempts-1) * expressQuoteBackoff, maxDur: time.Duration(expressQuoteAttempts) * expressQuoteBackoff},
+	}
+	for _, tc := range tests {
+		calls := 0
+		cs := newCheckout(tc.failures, &calls)
+		start := time.Now()
+		got := cs.quoteExpressShipping(context.Background(), &pb.Address{}, nil, standard)
+		elapsed := time.Since(start)
+		if calls != tc.wantCalls {
+			t.Errorf("%s: shipping calls = %d, want %d", tc.desc, calls, tc.wantCalls)
+		}
+		if got.GetUnits() != tc.wantUnits {
+			t.Errorf("%s: quote units = %d, want %d", tc.desc, got.GetUnits(), tc.wantUnits)
+		}
+		if elapsed < tc.minDur || elapsed >= tc.maxDur {
+			t.Errorf("%s: took %v, want in [%v, %v)", tc.desc, elapsed, tc.minDur, tc.maxDur)
+		}
+	}
+}
