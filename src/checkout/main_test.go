@@ -187,3 +187,56 @@ func TestSendToPostProcessorWithNilProducerDoesNotPanic(t *testing.T) {
 		t.Errorf("expected diagnostic log for nil producer, got: %q", logs.String())
 	}
 }
+
+func TestQuoteExpressShippingBacksOffOnlyBetweenFailures(t *testing.T) {
+	prevLogger, prevTracer := logger, tracer
+	logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	tracer = noop.NewTracerProvider().Tracer("test")
+	t.Cleanup(func() { logger, tracer = prevLogger, prevTracer })
+
+	var sleeps []time.Duration
+	origSleep := expressQuoteSleep
+	expressQuoteSleep = func(d time.Duration) { sleeps = append(sleeps, d) }
+	t.Cleanup(func() { expressQuoteSleep = origSleep })
+
+	newCheckout := func(failures int, calls *int) *checkout {
+		return &checkout{
+			shippingSvcAddr: "http://shipping.test",
+			httpClient: &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				*calls++
+				status, body := http.StatusOK, `{"cost_usd":{"currency_code":"USD","units":12}}`
+				if *calls <= failures {
+					status, body = http.StatusServiceUnavailable, ""
+				}
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: req}, nil
+			})},
+		}
+	}
+	standard := &pb.Money{CurrencyCode: "USD", Units: 5}
+
+	tests := []struct {
+		desc       string
+		failures   int
+		wantCalls  int
+		wantSleeps int
+		wantUnits  int64
+	}{
+		{desc: "first attempt succeeds", failures: 0, wantCalls: 1, wantSleeps: 0, wantUnits: 12},
+		{desc: "succeeds after one failure", failures: 1, wantCalls: 2, wantSleeps: 1, wantUnits: 12},
+		{desc: "all attempts fail falls back to standard", failures: expressQuoteAttempts, wantCalls: expressQuoteAttempts, wantSleeps: expressQuoteAttempts - 1, wantUnits: 5},
+	}
+	for _, tc := range tests {
+		sleeps = nil
+		calls := 0
+		got := newCheckout(tc.failures, &calls).quoteExpressShipping(context.Background(), &pb.Address{}, nil, standard)
+		if calls != tc.wantCalls {
+			t.Errorf("%s: quote calls = %d, want %d", tc.desc, calls, tc.wantCalls)
+		}
+		if len(sleeps) != tc.wantSleeps {
+			t.Errorf("%s: backoff sleeps = %d, want %d", tc.desc, len(sleeps), tc.wantSleeps)
+		}
+		if got.GetUnits() != tc.wantUnits {
+			t.Errorf("%s: quote units = %d, want %d", tc.desc, got.GetUnits(), tc.wantUnits)
+		}
+	}
+}
