@@ -187,3 +187,58 @@ func TestSendToPostProcessorWithNilProducerDoesNotPanic(t *testing.T) {
 		t.Errorf("expected diagnostic log for nil producer, got: %q", logs.String())
 	}
 }
+
+type fakeCartClient struct {
+	pb.CartServiceClient
+	items []*pb.CartItem
+}
+
+func (f fakeCartClient) GetCart(context.Context, *pb.GetCartRequest, ...grpc.CallOption) (*pb.Cart, error) {
+	return &pb.Cart{Items: f.items}, nil
+}
+
+type fakeCatalogClient struct{ pb.ProductCatalogServiceClient }
+
+func (fakeCatalogClient) GetProduct(_ context.Context, in *pb.GetProductRequest, _ ...grpc.CallOption) (*pb.Product, error) {
+	return &pb.Product{Id: in.GetId(), PriceUsd: &pb.Money{CurrencyCode: "USD", Units: 10}}, nil
+}
+
+type fakeCurrencyClient struct{ pb.CurrencyServiceClient }
+
+func (fakeCurrencyClient) Convert(_ context.Context, in *pb.CurrencyConversionRequest, _ ...grpc.CallOption) (*pb.Money, error) {
+	return in.GetFrom(), nil
+}
+
+func TestPrepareOrderAllowsMultipleProducts(t *testing.T) {
+	prevTracer := tracer
+	tracer = noop.NewTracerProvider().Tracer("test")
+	t.Cleanup(func() { tracer = prevTracer })
+
+	items := []*pb.CartItem{
+		{ProductId: "A", Quantity: 1},
+		{ProductId: "B", Quantity: 2},
+		{ProductId: "C", Quantity: 3},
+	}
+	cs := &checkout{
+		cartSvcClient:           fakeCartClient{items: items},
+		productCatalogSvcClient: fakeCatalogClient{},
+		currencySvcClient:       fakeCurrencyClient{},
+		shippingSvcAddr:         "http://shipping.test",
+		httpClient: &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"cost_usd":{"currency_code":"USD","units":5}}`)),
+				Header:     make(http.Header),
+				Request:    req,
+			}, nil
+		})},
+	}
+
+	prep, err := cs.prepareOrderItemsAndShippingQuoteFromCart(context.Background(), "user", "USD", &pb.Address{})
+	if err != nil {
+		t.Fatalf("prepareOrderItemsAndShippingQuoteFromCart() error = %v", err)
+	}
+	if got := len(prep.orderItems); got != len(items) {
+		t.Errorf("order items = %d, want %d", got, len(items))
+	}
+}
