@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -185,5 +186,45 @@ func TestSendToPostProcessorWithNilProducerDoesNotPanic(t *testing.T) {
 
 	if !strings.Contains(logs.String(), "Kafka producer is not initialized") {
 		t.Errorf("expected diagnostic log for nil producer, got: %q", logs.String())
+	}
+}
+
+func TestOrdersByCurrencyCounterIsInitialized(t *testing.T) {
+	ordersByCurrencyMu.Lock()
+	prev := make(map[string]int, len(ordersByCurrency))
+	for k, v := range ordersByCurrency {
+		prev[k] = v
+	}
+	ordersByCurrencyMu.Unlock()
+	t.Cleanup(func() {
+		ordersByCurrencyMu.Lock()
+		ordersByCurrency = prev
+		ordersByCurrencyMu.Unlock()
+	})
+
+	if ordersByCurrency == nil {
+		t.Fatal("ordersByCurrency is nil; PlaceOrder would panic with assignment to entry in nil map")
+	}
+
+	const currency = "TEST-CUR"
+	const n = 50
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// Same locked increment PlaceOrder performs.
+			ordersByCurrencyMu.Lock()
+			ordersByCurrency[currency]++
+			ordersByCurrencyMu.Unlock()
+		}()
+	}
+	wg.Wait()
+
+	ordersByCurrencyMu.Lock()
+	got := ordersByCurrency[currency]
+	ordersByCurrencyMu.Unlock()
+	if got != prev[currency]+n {
+		t.Errorf("ordersByCurrency[%q] = %d, want %d", currency, got, prev[currency]+n)
 	}
 }
