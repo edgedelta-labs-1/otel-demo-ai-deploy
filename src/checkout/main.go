@@ -83,7 +83,7 @@ const expressShippingFlag = "checkout-express-shipping"
 
 // ordersByCurrency counts placed orders per user currency.
 var (
-	ordersByCurrency   map[string]int
+	ordersByCurrency   = make(map[string]int)
 	ordersByCurrencyMu sync.Mutex
 )
 
@@ -341,6 +341,13 @@ func (cs *checkout) Watch(req *healthpb.HealthCheckRequest, ws healthpb.Health_W
 	return status.Errorf(codes.Unimplemented, "health check via Watch not implemented")
 }
 
+// recordOrderCurrency increments the per-currency order counter.
+func recordOrderCurrency(currency string) {
+	ordersByCurrencyMu.Lock()
+	ordersByCurrency[currency]++
+	ordersByCurrencyMu.Unlock()
+}
+
 func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (*pb.PlaceOrderResponse, error) {
 	span := trace.SpanFromContext(ctx)
 	span.SetAttributes(
@@ -379,9 +386,7 @@ func (cs *checkout) PlaceOrder(ctx context.Context, req *pb.PlaceOrderRequest) (
 		return nil, status.Errorf(codes.Internal, "failed to generate order uuid")
 	}
 
-	ordersByCurrencyMu.Lock()
-	ordersByCurrency[req.UserCurrency]++
-	ordersByCurrencyMu.Unlock()
+	recordOrderCurrency(req.UserCurrency)
 
 	prep, err := cs.prepareOrderItemsAndShippingQuoteFromCart(ctx, req.UserId, req.UserCurrency, req.Address)
 	if err != nil {

@@ -187,3 +187,24 @@ func TestSendToPostProcessorWithNilProducerDoesNotPanic(t *testing.T) {
 		t.Errorf("expected diagnostic log for nil producer, got: %q", logs.String())
 	}
 }
+
+func TestRecordOrderCurrencyFirstWriteDoesNotPanic(t *testing.T) {
+	ordersByCurrencyMu.Lock()
+	prev := ordersByCurrency["XTS"]
+	ordersByCurrencyMu.Unlock()
+
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("recordOrderCurrency panicked on first write: %v", r)
+		}
+	}()
+	recordOrderCurrency("XTS")
+	recordOrderCurrency("XTS")
+
+	ordersByCurrencyMu.Lock()
+	got := ordersByCurrency["XTS"]
+	ordersByCurrencyMu.Unlock()
+	if got != prev+2 {
+		t.Errorf("ordersByCurrency[XTS] = %d, want %d", got, prev+2)
+	}
+}
