@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -185,5 +186,29 @@ func TestSendToPostProcessorWithNilProducerDoesNotPanic(t *testing.T) {
 
 	if !strings.Contains(logs.String(), "Kafka producer is not initialized") {
 		t.Errorf("expected diagnostic log for nil producer, got: %q", logs.String())
+	}
+}
+
+func TestRecordOrderCurrencyConcurrentDoesNotPanic(t *testing.T) {
+	ordersByCurrencyMu.Lock()
+	before := ordersByCurrency["USD"]
+	ordersByCurrencyMu.Unlock()
+
+	const n = 100
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			recordOrderCurrency("USD")
+		}()
+	}
+	wg.Wait()
+
+	ordersByCurrencyMu.Lock()
+	got := ordersByCurrency["USD"] - before
+	ordersByCurrencyMu.Unlock()
+	if got != n {
+		t.Fatalf("ordersByCurrency[USD] increased by %d, want %d", got, n)
 	}
 }
