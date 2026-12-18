@@ -187,3 +187,73 @@ func TestSendToPostProcessorWithNilProducerDoesNotPanic(t *testing.T) {
 		t.Errorf("expected diagnostic log for nil producer, got: %q", logs.String())
 	}
 }
+
+type fakeCartClient struct {
+	pb.CartServiceClient
+	items []*pb.CartItem
+}
+
+func (f *fakeCartClient) GetCart(ctx context.Context, in *pb.GetCartRequest, opts ...grpc.CallOption) (*pb.Cart, error) {
+	return &pb.Cart{UserId: in.GetUserId(), Items: f.items}, nil
+}
+
+type fakeProductCatalogClient struct {
+	pb.ProductCatalogServiceClient
+}
+
+func (f *fakeProductCatalogClient) GetProduct(ctx context.Context, in *pb.GetProductRequest, opts ...grpc.CallOption) (*pb.Product, error) {
+	return &pb.Product{Id: in.GetId(), PriceUsd: &pb.Money{CurrencyCode: "USD", Units: 10}}, nil
+}
+
+type fakeCurrencyClient struct {
+	pb.CurrencyServiceClient
+}
+
+func (f *fakeCurrencyClient) Convert(ctx context.Context, in *pb.CurrencyConversionRequest, opts ...grpc.CallOption) (*pb.Money, error) {
+	return &pb.Money{CurrencyCode: in.GetToCode(), Units: in.GetFrom().GetUnits(), Nanos: in.GetFrom().GetNanos()}, nil
+}
+
+func TestPrepareOrderItemsAcceptsMultiProductCart(t *testing.T) {
+	prevTracer := tracer
+	tracer = noop.NewTracerProvider().Tracer("test")
+	t.Cleanup(func() { tracer = prevTracer })
+
+	shipping := &http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"cost_usd":{"currency_code":"USD","units":5}}`)),
+				Header:     make(http.Header),
+				Request:    req,
+			}, nil
+		}),
+	}
+	cartItems := []*pb.CartItem{
+		{ProductId: "OLJCESPC7Z", Quantity: 1},
+		{ProductId: "66VCHSJNUP", Quantity: 2},
+		{ProductId: "1YMWWN1N4O", Quantity: 3},
+	}
+	cs := &checkout{
+		shippingSvcAddr:         "http://shipping.test",
+		httpClient:              shipping,
+		cartSvcClient:           &fakeCartClient{items: cartItems},
+		productCatalogSvcClient: &fakeProductCatalogClient{},
+		currencySvcClient:       &fakeCurrencyClient{},
+	}
+
+	prep, err := cs.prepareOrderItemsAndShippingQuoteFromCart(context.Background(), "user-1", "USD", &pb.Address{})
+	if err != nil {
+		t.Fatalf("prepareOrderItemsAndShippingQuoteFromCart() error = %v", err)
+	}
+	if got, want := len(prep.orderItems), len(cartItems); got != want {
+		t.Fatalf("order items = %d, want %d", got, want)
+	}
+	for i, oi := range prep.orderItems {
+		if oi.GetItem().GetProductId() != cartItems[i].GetProductId() {
+			t.Errorf("order item %d product = %q, want %q", i, oi.GetItem().GetProductId(), cartItems[i].GetProductId())
+		}
+	}
+	if prep.shippingCostLocalized.GetUnits() != 5 {
+		t.Errorf("shipping units = %d, want 5", prep.shippingCostLocalized.GetUnits())
+	}
+}
