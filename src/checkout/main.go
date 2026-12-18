@@ -516,17 +516,29 @@ func (cs *checkout) quoteExpressShipping(ctx context.Context, address *pb.Addres
 	ctx, span := tracer.Start(ctx, "quoteExpressShipping")
 	defer span.End()
 
-	quote := standard
 	for attempt := 1; attempt <= expressQuoteAttempts; attempt++ {
 		q, err := cs.quoteShipping(ctx, address, items)
-		if err != nil {
-			logger.Warn("express shipping quote failed", slog.Int("attempt", attempt), slog.Any("error", err))
-		} else {
-			quote = q
+		if err == nil {
+			return q
 		}
-		time.Sleep(expressQuoteBackoff)
+		logger.Warn("express shipping quote failed", slog.Int("attempt", attempt), slog.Any("error", err))
+		if attempt == expressQuoteAttempts || expressQuoteWait(ctx, expressQuoteBackoff) != nil {
+			break
+		}
 	}
-	return quote
+	return standard
+}
+
+// expressQuoteWait waits d between express quote attempts, returning early if ctx is done.
+var expressQuoteWait = func(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 func mustCreateClient(svcAddr string) *grpc.ClientConn {
