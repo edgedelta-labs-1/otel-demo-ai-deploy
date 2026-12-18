@@ -187,3 +187,64 @@ func TestSendToPostProcessorWithNilProducerDoesNotPanic(t *testing.T) {
 		t.Errorf("expected diagnostic log for nil producer, got: %q", logs.String())
 	}
 }
+
+type fakeCartClient struct {
+	pb.CartServiceClient
+	items []*pb.CartItem
+}
+
+func (f fakeCartClient) GetCart(context.Context, *pb.GetCartRequest, ...grpc.CallOption) (*pb.Cart, error) {
+	return &pb.Cart{Items: f.items}, nil
+}
+
+type fakeProductCatalogClient struct {
+	pb.ProductCatalogServiceClient
+}
+
+func (fakeProductCatalogClient) GetProduct(_ context.Context, req *pb.GetProductRequest, _ ...grpc.CallOption) (*pb.Product, error) {
+	return &pb.Product{Id: req.GetId(), PriceUsd: &pb.Money{CurrencyCode: "USD", Units: 10}}, nil
+}
+
+type fakeCurrencyClient struct {
+	pb.CurrencyServiceClient
+}
+
+func (fakeCurrencyClient) Convert(_ context.Context, req *pb.CurrencyConversionRequest, _ ...grpc.CallOption) (*pb.Money, error) {
+	return &pb.Money{CurrencyCode: req.GetToCode(), Units: req.GetFrom().GetUnits(), Nanos: req.GetFrom().GetNanos()}, nil
+}
+
+// Regression: a cart with several distinct products must not be rejected
+// (d4fea4c8 capped orders at one product line and PlaceOrder returned INTERNAL).
+func TestPrepareOrderAcceptsMultipleDistinctProducts(t *testing.T) {
+	prevTracer := tracer
+	tracer = noop.NewTracerProvider().Tracer("test")
+	t.Cleanup(func() { tracer = prevTracer })
+
+	items := []*pb.CartItem{
+		{ProductId: "OLJCESPC7Z", Quantity: 1},
+		{ProductId: "66VCHSJNUP", Quantity: 2},
+		{ProductId: "1YMWWN1N4O", Quantity: 3},
+	}
+	cs := &checkout{
+		shippingSvcAddr:         "http://shipping.test",
+		cartSvcClient:           fakeCartClient{items: items},
+		productCatalogSvcClient: fakeProductCatalogClient{},
+		currencySvcClient:       fakeCurrencyClient{},
+		httpClient: &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"cost_usd":{"currency_code":"USD","units":5}}`)),
+				Header:     make(http.Header),
+				Request:    req,
+			}, nil
+		})},
+	}
+
+	prep, err := cs.prepareOrderItemsAndShippingQuoteFromCart(context.Background(), "user-1", "USD", &pb.Address{})
+	if err != nil {
+		t.Fatalf("prepareOrderItemsAndShippingQuoteFromCart() with %d distinct products error = %v", len(items), err)
+	}
+	if len(prep.orderItems) != len(items) {
+		t.Errorf("got %d order items, want %d", len(prep.orderItems), len(items))
+	}
+}
