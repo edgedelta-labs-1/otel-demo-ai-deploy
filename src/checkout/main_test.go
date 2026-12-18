@@ -187,3 +187,65 @@ func TestSendToPostProcessorWithNilProducerDoesNotPanic(t *testing.T) {
 		t.Errorf("expected diagnostic log for nil producer, got: %q", logs.String())
 	}
 }
+
+func TestQuoteExpressShippingRetriesOnlyOnFailure(t *testing.T) {
+	prevLogger, prevTracer, prevWait := logger, tracer, expressQuoteWait
+	logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	tracer = noop.NewTracerProvider().Tracer("test")
+	t.Cleanup(func() { logger, tracer, expressQuoteWait = prevLogger, prevTracer, prevWait })
+
+	standard := &pb.Money{CurrencyCode: "USD", Units: 8, Nanos: 990000000}
+	ok := `{"cost_usd":{"currency_code":"USD","units":12,"nanos":0}}`
+
+	tests := []struct {
+		desc      string
+		statuses  []int
+		cancel    bool
+		wantCalls int
+		wantWaits int
+		wantUnits int64
+	}{
+		{desc: "success on first attempt", statuses: []int{200}, wantCalls: 1, wantWaits: 0, wantUnits: 12},
+		{desc: "success after retries", statuses: []int{500, 500, 200}, wantCalls: 3, wantWaits: 2, wantUnits: 12},
+		{desc: "all attempts fail", statuses: []int{500, 500, 500}, wantCalls: 3, wantWaits: 2, wantUnits: 8},
+		{desc: "canceled context", statuses: []int{500, 500, 500}, cancel: true, wantCalls: 1, wantWaits: 1, wantUnits: 8},
+	}
+	for _, tc := range tests {
+		calls, waits := 0, 0
+		expressQuoteWait = func(ctx context.Context, d time.Duration) error {
+			waits++
+			if d != expressQuoteBackoff {
+				t.Errorf("%s: wait = %v, want %v", tc.desc, d, expressQuoteBackoff)
+			}
+			return ctx.Err()
+		}
+		cs := &checkout{
+			shippingSvcAddr: "http://shipping.test",
+			httpClient: &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				if calls >= len(tc.statuses) {
+					return nil, fmt.Errorf("unexpected quote attempt %d", calls+1)
+				}
+				status := tc.statuses[calls]
+				calls++
+				body := ok
+				if status != http.StatusOK {
+					body = ""
+				}
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: req}, nil
+			})},
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		if tc.cancel {
+			cancel()
+		}
+		// The transport ignores ctx so the canceled case exercises the loop's own guard.
+		got := cs.quoteExpressShipping(ctx, &pb.Address{}, nil, standard)
+		cancel()
+		if calls != tc.wantCalls || waits != tc.wantWaits {
+			t.Errorf("%s: calls = %d, waits = %d, want %d, %d", tc.desc, calls, waits, tc.wantCalls, tc.wantWaits)
+		}
+		if got.GetUnits() != tc.wantUnits {
+			t.Errorf("%s: quote units = %d, want %d", tc.desc, got.GetUnits(), tc.wantUnits)
+		}
+	}
+}
