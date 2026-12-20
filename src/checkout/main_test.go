@@ -19,9 +19,11 @@ import (
 	"github.com/launchdarkly/go-server-sdk/v7/testhelpers/ldtestdata"
 	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
 
 	pb "github.com/open-telemetry/opentelemetry-demo/src/checkout/genproto/oteldemo"
 )
@@ -185,5 +187,43 @@ func TestSendToPostProcessorWithNilProducerDoesNotPanic(t *testing.T) {
 
 	if !strings.Contains(logs.String(), "Kafka producer is not initialized") {
 		t.Errorf("expected diagnostic log for nil producer, got: %q", logs.String())
+	}
+}
+
+// failingCartClient fails GetCart so PlaceOrder returns right after counting the order.
+type failingCartClient struct {
+	pb.CartServiceClient
+}
+
+func (failingCartClient) GetCart(context.Context, *pb.GetCartRequest, ...grpc.CallOption) (*pb.Cart, error) {
+	return nil, fmt.Errorf("cart unavailable")
+}
+
+func TestPlaceOrderCountsOrdersByCurrencyWithoutPanic(t *testing.T) {
+	prevLogger, prevTracer := logger, tracer
+	logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	tracer = noop.NewTracerProvider().Tracer("test")
+	t.Cleanup(func() { logger, tracer = prevLogger, prevTracer })
+
+	ordersByCurrencyMu.Lock()
+	before := ordersByCurrency["EUR"]
+	ordersByCurrencyMu.Unlock()
+
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("PlaceOrder panicked: %v", r)
+		}
+	}()
+	cs := &checkout{cartSvcClient: failingCartClient{}}
+	_, err := cs.PlaceOrder(context.Background(), &pb.PlaceOrderRequest{UserId: "u1", UserCurrency: "EUR"})
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("PlaceOrder error = %v, want codes.Internal from cart failure", err)
+	}
+
+	ordersByCurrencyMu.Lock()
+	after := ordersByCurrency["EUR"]
+	ordersByCurrencyMu.Unlock()
+	if after != before+1 {
+		t.Errorf("ordersByCurrency[EUR] = %d, want %d", after, before+1)
 	}
 }
